@@ -1,0 +1,400 @@
+name: build-golfbattle-plus
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps
+        run: brew install cmake
+
+      - name: Build Dobby (iOS arm64)
+        run: |
+          set -e
+          git clone --depth 1 --recursive https://github.com/jmpews/Dobby.git /tmp/Dobby
+          cd /tmp/Dobby
+          mkdir -p build-ios && cd build-ios
+          cmake .. \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release
+          make -j$(sysctl -n hw.ncpu)
+          mkdir -p "$GITHUB_WORKSPACE/vendor"
+          find . -name "libdobby.a" -exec cp {} "$GITHUB_WORKSPACE/vendor/" \;
+          find /tmp/Dobby -name "dobby.h" -exec cp {} "$GITHUB_WORKSPACE/vendor/" \;
+
+      - name: Write main.mm
+        run: |
+          cat > main.mm <<'MAINMM'
+          // language: Objective-C++ / C++, file: main.mm
+          // target: iOS 15+, arm64, Golf Battle 2.26.0
+          // goal: UIKit Touch Injection (LiveContainer Compatible, No Crash)
+
+          #import <UIKit/UIKit.h>
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #include <dlfcn.h>
+          #include <string.h>
+          #include "dobby.h"
+
+          @interface NSNull (SafeFix)
+          - (NSString *)lastPathComponent;
+          @end
+          @implementation NSNull (SafeFix)
+          - (NSString *)lastPathComponent { return @""; }
+          @end
+
+          static NSString *g_logPath = nil;
+          static void SetupLogFile() {
+              NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+              g_logPath = [[paths objectAtIndex:0] stringByAppendingPathComponent:@"Lunar_Log.txt"];
+              [[NSFileManager defaultManager] removeItemAtPath:g_logPath error:nil];
+          }
+
+          static void LogToFile(NSString *format, ...) {
+              va_list args; va_start(args, format);
+              NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+              va_end(args);
+              NSLog(@"[LN] %@", msg);
+              if (!g_logPath) return;
+              NSString *line = [NSString stringWithFormat:@"[LN] %@\n", msg];
+              NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:g_logPath];
+              if (fh) { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
+              else { [line writeToFile:g_logPath atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+          }
+
+          // === UIKIT TOUCH INJECTION ===
+          static void sendUIKitTouch(UIWindow *window, UITouchPhase phase, CGPoint pt, UITouch *existingTouch) {
+              UITouch *touch = existingTouch ?: [[UITouch alloc] init];
+              
+              // KVC seguro (sem a chave _view que causa crash)
+              [touch setValue:[NSValue valueWithCGPoint:pt] forKey:@"_locationInWindow"];
+              [touch setValue:[NSValue valueWithCGPoint:pt] forKey:@"_previousLocationInWindow"];
+              [touch setValue:@(phase) forKey:@"_phase"];
+              [touch setValue:window forKey:@"_window"];
+
+              UIEvent *event = [[UIEvent alloc] init];
+              [event setValue:[NSSet setWithObject:touch] forKey:@"_touches"];
+              
+              [window sendEvent:event];
+          }
+
+          static void tap(float x, float y) {
+              CGSize size = [UIScreen mainScreen].bounds.size;
+              CGPoint pt = CGPointMake(size.width * x, size.height * y);
+              
+              UIWindow *window = [UIApplication sharedApplication].keyWindow;
+              if (!window) {
+                  LogToFile(@"[Touch] ERRO: UIWindow nil.");
+                  return;
+              }
+              
+              LogToFile(@"[Touch] Tap %.2f, %.2f", x, y);
+              UITouch *touch = [[UITouch alloc] init];
+              sendUIKitTouch(window, UITouchPhaseBegan, pt, touch);
+              usleep(50000);
+              sendUIKitTouch(window, UITouchPhaseEnded, pt, touch);
+          }
+
+          static void swipe(float x1, float y1, float x2, float y2, float duration) {
+              CGSize size = [UIScreen mainScreen].bounds.size;
+              CGPoint start = CGPointMake(size.width * x1, size.height * y1);
+              CGPoint end = CGPointMake(size.width * x2, size.height * y2);
+              
+              UIWindow *window = [UIApplication sharedApplication].keyWindow;
+              if (!window) return;
+              
+              LogToFile(@"[Touch] Swipe %.2f,%.2f -> %.2f,%.2f", x1, y1, x2, y2);
+              UITouch *touch = [[UITouch alloc] init];
+              sendUIKitTouch(window, UITouchPhaseBegan, start, touch);
+              usleep((int)(duration * 1000000 * 0.2));
+              
+              for (int i = 1; i <= 10; i++) {
+                  float t = (float)i / 10.0f;
+                  CGPoint pt = CGPointMake(start.x + (end.x - start.x) * t, start.y + (end.y - start.y) * t);
+                  sendUIKitTouch(window, UITouchPhaseMoved, pt, touch);
+                  usleep((int)(duration * 1000000 * 0.08));
+              }
+              sendUIKitTouch(window, UITouchPhaseEnded, end, touch);
+          }
+
+          // === HOOKS & BOT ===
+          namespace il2 {
+              typedef void*  (*domain_get_t)();
+              typedef void** (*domain_get_assemblies_t)(void*, size_t*);
+              typedef void*  (*assembly_get_image_t)(void*);
+              typedef size_t (*image_get_class_count_t)(void*);
+              typedef void*  (*image_get_class_t)(void*, size_t);
+              typedef void*  (*class_get_name_t)(void*);
+              typedef void*  (*class_get_method_from_name_t)(void*, const char*, int);
+
+              static domain_get_t                  domain_get;
+              static domain_get_assemblies_t       domain_get_assemblies;
+              static assembly_get_image_t          assembly_get_image;
+              static image_get_class_count_t       image_get_class_count;
+              static image_get_class_t             image_get_class;
+              static class_get_name_t              class_get_name;
+              static class_get_method_from_name_t  class_get_method_from_name;
+
+              static bool init() {
+                  domain_get                 = (domain_get_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+                  domain_get_assemblies      = (domain_get_assemblies_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
+                  assembly_get_image         = (assembly_get_image_t)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
+                  image_get_class_count      = (image_get_class_count_t)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
+                  image_get_class            = (image_get_class_t)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
+                  class_get_name             = (class_get_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
+                  class_get_method_from_name = (class_get_method_from_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
+                  return domain_get != nullptr;
+              }
+          }
+
+          static void* find_class_simple(const char* name) {
+              if (!il2::domain_get) return nullptr;
+              void* domain = il2::domain_get();
+              size_t n = 0;
+              void** asms = il2::domain_get_assemblies(domain, &n);
+              for (size_t i = 0; i < n; i++) {
+                  void* img = il2::assembly_get_image(asms[i]);
+                  if (!img) continue;
+                  size_t cc = il2::image_get_class_count(img);
+                  for (size_t c = 0; c < cc; c++) {
+                      void* k = il2::image_get_class(img, c);
+                      if (!k) continue;
+                      const char* kn = (const char*)il2::class_get_name(k);
+                      if (kn && strcmp(kn, name) == 0) return k;
+                  }
+              }
+              return nullptr;
+          }
+
+          static void* get_method_ptr(void* klass, const char* method, int argc) {
+              void* m = il2::class_get_method_from_name(klass, method, argc);
+              if (!m) return nullptr;
+              return *(void**)m;
+          }
+
+          static void (*orig_WatchAd)(void* self, void* callback) = nullptr;
+          static void hook_WatchAd(void* self, void* callback) {
+              LogToFile(@"[AdBypass] Anúncio saltado.");
+              if (callback) {
+                  void (*cb)(void*, bool) = (void (*)(void*, bool))callback;
+                  cb(self, true);
+              }
+          }
+
+          static void install_hooks() {
+              const char* adClasses[] = {"RewardedVideos", "RewardedVideosAdHandler"};
+              for (auto cn : adClasses) {
+                  void* k = find_class_simple(cn);
+                  if (!k) continue;
+                  void* m1 = get_method_ptr(k, "Show", 1);
+                  if (m1) { DobbyHook(m1, (void*)hook_WatchAd, (void**)&orig_WatchAd); LogToFile(@"Hooked Ad on %s", cn); }
+              }
+          }
+
+          @interface AutoBot : NSObject
+          @property (nonatomic, assign) BOOL running;
+          @property (nonatomic, assign) int step;
+          @property (nonatomic, assign) int round;
+          + (instancetype)shared;
+          - (void)start;
+          - (void)stop;
+          @end
+
+          @implementation AutoBot
+          + (instancetype)shared {
+              static AutoBot *inst = nil;
+              static dispatch_once_t onceToken;
+              dispatch_once(&onceToken, ^{ inst = [[AutoBot alloc] init]; });
+              return inst;
+          }
+
+          - (void)start {
+              if (self.running) return;
+              self.running = YES;
+              self.round = 1;
+              LogToFile(@"[Bot] Auto-Play Iniciado.");
+              [self nextStep:1 delay:0.5];
+          }
+
+          - (void)stop {
+              self.running = NO;
+              LogToFile(@"[Bot] Auto-Play Parado.");
+          }
+
+          - (void)nextStep:(int)step delay:(float)delay {
+              self.step = step;
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                  if (self.running) [self executeStep];
+              });
+          }
+
+          - (void)executeStep {
+              switch (self.step) {
+                  case 1:
+                      LogToFile(@"[Bot] 1. Entrar na partida");
+                      tap(0.75, 0.35);
+                      [self nextStep:2 delay:2.0]; break;
+                  case 2:
+                      LogToFile(@"[Bot] 2. Elite 500k");
+                      tap(0.5, 0.6);
+                      [self nextStep:3 delay:8.0]; break;
+                  case 3:
+                      LogToFile(@"[Bot] 3. Preparar...");
+                      [self nextStep:4 delay:4.0]; break;
+                  case 4:
+                      LogToFile(@"[Bot] 4. Tacada 1");
+                      swipe(0.5, 0.8, 0.5, 0.95, 0.3);
+                      [self nextStep:5 delay:5.0]; break;
+                  case 5:
+                      LogToFile(@"[Bot] 5. iGameGod Menu");
+                      tap(0.1, 0.08);
+                      [self nextStep:6 delay:1.0]; break;
+                  case 6:
+                      LogToFile(@"[Bot] 6. Hole in One ON");
+                      tap(0.5, 0.6);
+                      [self nextStep:7 delay:1.0]; break;
+                  case 7:
+                      LogToFile(@"[Bot] 7. Fechar Menu");
+                      tap(0.1, 0.08);
+                      [self nextStep:8 delay:1.0]; break;
+                  case 8:
+                      LogToFile(@"[Bot] 8. Tacada 2 (Hole in One)");
+                      swipe(0.5, 0.8, 0.5, 0.95, 0.3);
+                      [self nextStep:9 delay:8.0]; break;
+                  case 9:
+                      LogToFile(@"[Bot] 9. Desativar Hole in One");
+                      tap(0.1, 0.08);
+                      [self nextStep:10 delay:1.0]; break;
+                  case 10:
+                      tap(0.5, 0.6);
+                      [self nextStep:11 delay:1.0]; break;
+                  case 11:
+                      tap(0.1, 0.08);
+                      self.round++;
+                      if (self.round > 3) {
+                          [self nextStep:20 delay:1.0];
+                      } else {
+                          LogToFile(@"[Bot] Ronda %d", self.round);
+                          [self nextStep:3 delay:2.0];
+                      }
+                      break;
+                  case 20:
+                      LogToFile(@"[Bot] 10. Voltar ao Menu");
+                      tap(0.08, 0.92);
+                      self.round = 1;
+                      [self nextStep:1 delay:4.0];
+                      break;
+              }
+          }
+          @end
+
+          @interface LunarMenuWindow : UIWindow
+          @property (nonatomic, strong) UIButton* toggle;
+          @property (nonatomic, strong) UIView*   panel;
+          @end
+
+          @implementation LunarMenuWindow
+          - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+              UIView *hitView = [super hitTest:point withEvent:event];
+              if (hitView == self.toggle || [hitView isDescendantOfView:self.panel]) return hitView;
+              if (hitView == self || hitView == self.rootViewController.view) return nil;
+              return hitView;
+          }
+
+          - (instancetype)init {
+              if ((self = [super initWithFrame:UIScreen.mainScreen.bounds])) {
+                  self.windowLevel = UIWindowLevelAlert + 1;
+                  self.backgroundColor = UIColor.clearColor;
+                  self.rootViewController = [[UIViewController alloc] init];
+                  self.rootViewController.view.backgroundColor = [UIColor clearColor];
+
+                  self.toggle = [UIButton buttonWithType:UIButtonTypeSystem];
+                  self.toggle.frame = CGRectMake(20, 100, 56, 56);
+                  self.toggle.layer.cornerRadius = 28;
+                  self.toggle.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+                  [self.toggle setTitle:@"L" forState:UIControlStateNormal];
+                  [self.toggle setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+                  [self.toggle addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+                  [self.rootViewController.view addSubview:self.toggle];
+
+                  self.panel = [[UIView alloc] initWithFrame:CGRectMake(20, 170, 260, 200)];
+                  self.panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.88];
+                  self.panel.layer.cornerRadius = 12;
+                  self.panel.hidden = YES;
+                  [self.rootViewController.view addSubview:self.panel];
+
+                  UIButton *btnBot = [UIButton buttonWithType:UIButtonTypeSystem];
+                  btnBot.frame = CGRectMake(15, 15, 230, 40);
+                  btnBot.backgroundColor = [UIColor colorWithRed:0.2 green:0.6 blue:0.2 alpha:1];
+                  btnBot.layer.cornerRadius = 8;
+                  [btnBot setTitle:@"Iniciar Auto-Play Bot" forState:UIControlStateNormal];
+                  [btnBot setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+                  [btnBot addTarget:self action:@selector(toggleBot) forControlEvents:UIControlEventTouchUpInside];
+                  [self.panel addSubview:btnBot];
+
+                  UILabel* info = [[UILabel alloc] initWithFrame:CGRectMake(15, 65, 230, 120)];
+                  info.text = @"⚡ BOT ATIVO:\nMétodo UIKit corrigido. O crash da KVC foi removido.\nSe o jogo ignorar os toques, é a limitação do LiveContainer.";
+                  info.numberOfLines = 0;
+                  info.textColor = UIColor.whiteColor;
+                  info.font = [UIFont systemFontOfSize:11];
+                  [self.panel addSubview:info];
+              }
+              return self;
+          }
+          - (void)togglePanel { self.panel.hidden = !self.panel.hidden; }
+          - (void)toggleBot {
+              AutoBot *bot = [AutoBot shared];
+              if (bot.running) [bot stop];
+              else [bot start];
+          }
+          @end
+
+          __attribute__((constructor))
+          static void on_load() {
+              SetupLogFile();
+              LogToFile(@"loaded");
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  install_hooks();
+                  static LunarMenuWindow* menu = nil;
+                  menu = [[LunarMenuWindow alloc] init];
+                  menu.hidden = NO;
+                  LogToFile(@"menu ready");
+              });
+          }
+          MAINMM
+
+      - name: Compile dylib (xcrun)
+        run: |
+          set -e
+          xcrun -sdk iphoneos clang++ \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -fblocks \
+            -std=c++17 \
+            -Ivendor -I. \
+            -dynamiclib -o golfcheat.dylib \
+            main.mm \
+            vendor/libdobby.a \
+            -framework Foundation \
+            -framework UIKit \
+            -Wl,-undefined,dynamic_lookup
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: golfbattle-plus-build
+          path: golfcheat.dylib
+          retention-days: 30
